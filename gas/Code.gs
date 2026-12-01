@@ -949,13 +949,33 @@ function apiGetSubmissionsCsv_(admin, body) {
   };
 }
 
+function extractSubmitterName_(fields, values) {
+  if (!Array.isArray(fields) || !values) return '';
+  const nameRe = /제출자|작성자|신청자|신청인|성명|성함|이름|학생명|본인|name/i;
+  for (let i = 0; i < fields.length; i++) {
+    const f = fields[i];
+    if (f.type === 'text' && nameRe.test(String(f.label || ''))) {
+      const v = String(values[f.id] || '').trim();
+      if (v) return v.replace(/[\\/:*?"<>|\r\n]+/g, '_').slice(0, 40);
+    }
+  }
+  return '';
+}
+
+function buildSubmissionPdfName_(template, values, createdAt) {
+  const title = (template && template.title ? String(template.title) : 'submission')
+    .replace(/[\\/:*?"<>|\r\n]+/g, '_');
+  const stamp = Utilities.formatDate(new Date(createdAt), 'Asia/Seoul', 'yyyyMMdd_HHmmss');
+  const subName = extractSubmitterName_(template && template.fields, values);
+  return (subName ? subName + '_' + title + '_' + stamp : title + '_' + stamp) + '.pdf';
+}
+
 function apiGetSubmissionPdf_(admin, body) {
   const sRow = findRow_('submissions', 'id', String(body.id));
   if (!sRow) throw httpError(404, '제출본을 찾을 수 없습니다.');
   const s = rowToSubmission_(sRow);
   const t = getTemplateOr404_(s.templateId, admin);
-  const stamp = String(s.createdAt).slice(0, 19).replace(/[:T]/g, '-');
-  const name = (t ? t.title : 'submission') + '_' + stamp + '.pdf';
+  const name = buildSubmissionPdfName_(t, s.values, s.createdAt);
   return readDriveFileBase64_(s.pdfFileId, 'application/pdf', name);
 }
 
@@ -1027,9 +1047,8 @@ function apiSubmitForm_(body) {
 
   const sid = randomId_(12);
   const createdAt = nowIso_();
-  const stamp = createdAt.slice(0, 19).replace(/[:T]/g, '-');
-  const pdfFileName = t.title + '_' + stamp + '.pdf';
-  const pdfBlob = Utilities.newBlob(pdfBytes, 'application/pdf', sid + '.pdf');
+  const pdfFileName = buildSubmissionPdfName_(t, values, createdAt);
+  const pdfBlob = Utilities.newBlob(pdfBytes, 'application/pdf', pdfFileName);
   const file = DriveApp.getFolderById(getProp_('SUBMISSIONS_FOLDER_ID')).createFile(pdfBlob);
 
   appendRowObj_('submissions', {
@@ -1067,6 +1086,7 @@ function apiSubmitForm_(body) {
   return {
     ok: true,
     id: sid,
+    fileName: pdfFileName,
     receiptToken: t.settings.allowDownload ? receiptToken_(sid) : null,
   };
 }
@@ -1079,8 +1099,7 @@ function apiGetReceiptPdf_(body) {
   const s = rowToSubmission_(sRow);
   const tRow = findRow_('templates', 'id', s.templateId);
   const t = rowToTemplate_(tRow);
-  const stamp = String(s.createdAt).slice(0, 19).replace(/[:T]/g, '-');
-  const name = (t ? t.title : 'submission') + '_' + stamp + '.pdf';
+  const name = buildSubmissionPdfName_(t, s.values, s.createdAt);
   return readDriveFileBase64_(s.pdfFileId, 'application/pdf', name);
 }
 

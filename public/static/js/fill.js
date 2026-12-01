@@ -415,7 +415,7 @@ function showDone(res, pdfBlob) {
     res.receiptToken && pdfBlob
       ? h('button', {
         class: 'btn primary',
-        onclick: () => downloadBlob(pdfBlob, `${state.form.title}.pdf`),
+        onclick: () => downloadBlob(pdfBlob, res.fileName || `${state.form.title}.pdf`),
       }, '작성한 문서 PDF 내려받기')
       : null)));
   window.scrollTo(0, 0);
