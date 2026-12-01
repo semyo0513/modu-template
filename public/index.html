@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>모두의 서식</title>
+<link rel="stylesheet" href="static/css/app.css">
+</head>
+<body>
+<div class="done-wrap"><div><div class="spinner"></div><div class="muted">이동 중…</div></div></div>
+<script type="module">
+  import { getToken } from './static/js/config.js';
+  location.replace(getToken() ? 'admin.html' : 'login.html');
+</script>
+</body>
+</html>

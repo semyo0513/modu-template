@@ -1,0 +1,145 @@
+import { api, h, toast, modal, loadDocument, copyText, shareLink, blobToBase64 } from './common.js';
+import { pickFromDrive } from './drive.js';
+import { setupNav } from './nav.js';
+
+const listEl = document.getElementById('list');
+const emptyEl = document.getElementById('empty');
+let config = { google: {} };
+const state = { me: null };
+
+async function init() {
+  const [me, cfg] = await Promise.all([setupNav(), api('config')]);
+  state.me = me;
+  config = cfg;
+  if (me.role === 'super') document.querySelector('.page-head h1').textContent = '전체 문서';
+  await refresh();
+}
+
+async function refresh() {
+  const items = await api('listTemplates');
+  listEl.innerHTML = '';
+  emptyEl.classList.toggle('hidden', items.length > 0);
+  for (const t of items) listEl.appendChild(card(t));
+}
+
+function shareUrl(t) { return shareLink(t.slug); }
+
+function card(t) {
+  const thumb = h('div', { class: 'thumb', title: '편집', onclick: () => { location.href = `editor.html?id=${encodeURIComponent(t.id)}`; } });
+  renderThumb(thumb, t);
+  return h('div', { class: 'card tpl' },
+    thumb,
+    h('div', { class: 'meta' },
+      h('h3', {}, t.title),
+      h('div', { class: 'row', style: { flex: 'none', gap: '6px', justifyContent: 'flex-start' } },
+        h('span', { class: 'badge' + (t.published ? ' on' : '') }, t.published ? '배포 중' : '미배포'),
+        h('span', { class: 'muted small' }, `입력칸 ${t.fields.length}개 · 제출 ${t.submissionCount || 0}건`)),
+      state.me && state.me.role === 'super' ? h('div', { class: 'owner', style: { marginTop: '4px' } }, `담당: ${t.ownerId === state.me.id ? '나' : (t.ownerName || '없음')}`) : null),
+    h('div', { class: 'actions' },
+      h('a', { class: 'btn sm primary', href: `editor.html?id=${encodeURIComponent(t.id)}` }, '편집'),
+      h('a', { class: 'btn sm', href: `submissions.html?id=${encodeURIComponent(t.id)}` }, '제출 현황'),
+      t.published ? h('button', { class: 'btn sm', onclick: () => copyText(shareUrl(t)).then(() => toast('배포 주소를 복사했습니다.')) }, '링크 복사') : null,
+      h('button', { class: 'btn sm', onclick: () => duplicate(t) }, '복제'),
+      h('button', { class: 'btn sm danger', onclick: () => remove(t) }, '삭제')));
+}
+
+async function renderThumb(el, t) {
+  try {
+    const doc = await loadDocument({ action: 'getTemplateFile', params: { id: t.id } }, t.fileMime);
+    const c = document.createElement('canvas');
+    await doc.pages[0].render(c, 260);
+    el.appendChild(c);
+  } catch {
+    el.textContent = t.fileMime === 'application/pdf' ? 'PDF' : '이미지';
+  }
+}
+
+async function duplicate(t) {
+  try {
+    await api('duplicateTemplate', { id: t.id });
+    toast('복제했습니다.');
+    refresh();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function remove(t) {
+  if (!confirm(`'${t.title}' 문서와 제출된 ${t.submissionCount || 0}건을 모두 삭제할까요? 되돌릴 수 없습니다.`)) return;
+  try {
+    await api('deleteTemplate', { id: t.id });
+    toast('삭제했습니다.');
+    refresh();
+  } catch (e) { toast(e.message, true); }
+}
+
+// ---------- new document dialog ----------
+function openNew() {
+  const titleInput = h('input', { type: 'text', placeholder: '비워두면 파일 이름을 사용합니다' });
+  const fileInput = h('input', { type: 'file', accept: 'application/pdf,image/png,image/jpeg,image/webp', class: 'hidden' });
+  const drop = h('div', { class: 'dropzone' },
+    h('div', { style: { fontSize: '28px' } }, '⬆'),
+    h('div', {}, h('b', {}, '파일을 끌어다 놓거나 클릭해서 선택')),
+    h('div', { class: 'small' }, 'PDF · PNG · JPG · WEBP (최대 20MB)'));
+  drop.addEventListener('click', () => fileInput.click());
+  ['dragenter', 'dragover'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('over'); }));
+  ['dragleave', 'drop'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove('over'); }));
+  drop.addEventListener('drop', (e) => { const f = e.dataTransfer.files[0]; if (f) upload(f); });
+  fileInput.addEventListener('change', () => { if (fileInput.files[0]) upload(fileInput.files[0]); });
+
+  const g = config.google || {};
+  const pickerReady = g.clientId && g.apiKey;
+  const linkInput = h('input', { type: 'url', placeholder: 'https://drive.google.com/file/d/…/view' });
+  const drivePane = h('div', { class: 'hidden' },
+    h('div', { style: { marginBottom: '18px' } },
+      h('button', {
+        class: 'btn primary block', disabled: !pickerReady,
+        onclick: async () => {
+          try {
+            const picked = await pickFromDrive(g);
+            if (!picked) return;
+            await importDrive({ fileId: picked.fileId, accessToken: picked.accessToken, title: titleInput.value });
+          } catch (e) { toast(e.message, true); }
+        },
+      }, '📁 구글 드라이브에서 선택'),
+      !pickerReady ? h('p', { class: 'muted small', style: { margin: '6px 0 0' } },
+        '드라이브 선택 창을 쓰려면 GAS 스크립트 속성에 GOOGLE_CLIENT_ID, GOOGLE_API_KEY, GOOGLE_APP_ID를 설정하세요. (README 참고) 아래의 공유 링크 방식은 바로 사용할 수 있습니다.') : null),
+    h('label', { class: 'field' }, h('span', {}, '또는 공유 링크로 불러오기 ("링크가 있는 모든 사용자" 공유 필요)'),
+      h('div', { class: 'share-box' }, linkInput,
+        h('button', { class: 'btn', onclick: () => linkInput.value.trim() && importDrive({ url: linkInput.value.trim(), title: titleInput.value }) }, '불러오기'))));
+  const uploadPane = h('div', {}, drop, fileInput);
+
+  const tabUp = h('button', { class: 'active' }, '파일 업로드');
+  const tabDrive = h('button', {}, '구글 드라이브');
+  tabUp.onclick = () => { tabUp.classList.add('active'); tabDrive.classList.remove('active'); uploadPane.classList.remove('hidden'); drivePane.classList.add('hidden'); };
+  tabDrive.onclick = () => { tabDrive.classList.add('active'); tabUp.classList.remove('active'); drivePane.classList.remove('hidden'); uploadPane.classList.add('hidden'); };
+
+  const status = h('div', { class: 'muted small', style: { marginTop: '10px', minHeight: '18px' } });
+  const m = modal({
+    title: '새 문서 만들기',
+    body: h('div', {},
+      h('label', { class: 'field' }, h('span', {}, '문서 제목'), titleInput),
+      h('div', { class: 'tabs' }, tabUp, tabDrive),
+      uploadPane, drivePane, status),
+  });
+
+  async function upload(file) {
+    status.textContent = '업로드 중…';
+    try {
+      const fileBase64 = await blobToBase64(file);
+      const t = await api('createTemplate', { title: titleInput.value, fileName: file.name, fileBase64 });
+      m.close();
+      location.href = `editor.html?id=${encodeURIComponent(t.id)}`;
+    } catch (e) { status.textContent = ''; toast(e.message, true); }
+  }
+  async function importDrive(body) {
+    status.textContent = '드라이브에서 가져오는 중…';
+    try {
+      const t = await api('importDrive', body);
+      m.close();
+      location.href = `editor.html?id=${encodeURIComponent(t.id)}`;
+    } catch (e) { status.textContent = ''; toast(e.message, true); }
+  }
+}
+
+document.getElementById('new').onclick = openNew;
+document.getElementById('new2').onclick = openNew;
+init().catch((e) => toast(e.message, true));
