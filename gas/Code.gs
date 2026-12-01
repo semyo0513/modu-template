@@ -76,6 +76,7 @@ function doPost(e) {
  */
 function setup() {
   ensureInitialized_();
+  writeLog_('INFO', 'setup', 'system', getProp_('SPREADSHEET_ID'), '수동 초기화 실행', 'OK');
   Logger.log('초기화 완료! Spreadsheet ID: ' + getProp_('SPREADSHEET_ID'));
   Logger.log('Root Folder ID: ' + getProp_('ROOT_FOLDER_ID'));
 }
@@ -87,20 +88,42 @@ function setup() {
 function handleAction(action, body) {
   ensureInitialized_();
 
+  const LOGGABLE = {
+    createTemplate: true,
+    importDrive: true,
+    updateTemplate: true,
+    replaceTemplateFile: true,
+    duplicateTemplate: true,
+    deleteTemplate: true,
+    submitForm: true,
+    deleteSubmission: true,
+    updateMe: true,
+    updateMyPassword: true,
+    sendTestMail: true,
+    createUser: true,
+    updateUser: true,
+    deleteUser: true,
+  };
+
+  let result;
   switch (action) {
     // ---- public / auth ----
     case 'healthz':
       return jsonOut({ ok: true });
     case 'login':
       return jsonOut(apiLogin_(body));
-    case 'logout':
+    case 'logout': {
+      const admin = readSession_(body);
+      if (admin) writeLog_('INFO', 'logout', admin.username, '', '로그아웃', 'OK');
       return jsonOut({ ok: true });
+    }
     case 'getForm':
       return jsonOut(apiGetForm_(body));
     case 'getFormFile':
       return jsonOut(apiGetFormFile_(body));
     case 'submitForm':
-      return jsonOut(apiSubmitForm_(body));
+      result = apiSubmitForm_(body);
+      break;
     case 'getReceiptPdf':
       return jsonOut(apiGetReceiptPdf_(body));
 
@@ -113,30 +136,36 @@ function handleAction(action, body) {
       requireAdmin_(body);
       return jsonOut({
         google: {
-          clientId: getProp_('GOOGLE_CLIENT_ID', ''),
-          apiKey: getProp_('GOOGLE_API_KEY', ''),
-          appId: getProp_('GOOGLE_APP_ID', ''),
+          clientId: getSetting_('GOOGLE_CLIENT_ID', ''),
+          apiKey: getSetting_('GOOGLE_API_KEY', ''),
+          appId: getSetting_('GOOGLE_APP_ID', ''),
         },
       });
     }
     case 'listTemplates':
       return jsonOut(apiListTemplates_(requireAdmin_(body), body));
     case 'createTemplate':
-      return jsonOut(apiCreateTemplate_(requireAdmin_(body), body));
+      result = apiCreateTemplate_(requireAdmin_(body), body);
+      break;
     case 'importDrive':
-      return jsonOut(apiImportDrive_(requireAdmin_(body), body));
+      result = apiImportDrive_(requireAdmin_(body), body);
+      break;
     case 'getTemplate':
       return jsonOut(adminView_(getTemplateOr404_(body.id, requireAdmin_(body))));
     case 'getTemplateFile':
       return jsonOut(apiGetTemplateFile_(requireAdmin_(body), body));
     case 'updateTemplate':
-      return jsonOut(apiUpdateTemplate_(requireAdmin_(body), body));
+      result = apiUpdateTemplate_(requireAdmin_(body), body);
+      break;
     case 'replaceTemplateFile':
-      return jsonOut(apiReplaceTemplateFile_(requireAdmin_(body), body));
+      result = apiReplaceTemplateFile_(requireAdmin_(body), body);
+      break;
     case 'duplicateTemplate':
-      return jsonOut(apiDuplicateTemplate_(requireAdmin_(body), body));
+      result = apiDuplicateTemplate_(requireAdmin_(body), body);
+      break;
     case 'deleteTemplate':
-      return jsonOut(apiDeleteTemplate_(requireAdmin_(body), body));
+      result = apiDeleteTemplate_(requireAdmin_(body), body);
+      break;
 
     // ---- submissions ----
     case 'listSubmissions':
@@ -146,15 +175,19 @@ function handleAction(action, body) {
     case 'getSubmissionPdf':
       return jsonOut(apiGetSubmissionPdf_(requireAdmin_(body), body));
     case 'deleteSubmission':
-      return jsonOut(apiDeleteSubmission_(requireAdmin_(body), body));
+      result = apiDeleteSubmission_(requireAdmin_(body), body);
+      break;
 
     // ---- my account ----
     case 'updateMe':
-      return jsonOut(apiUpdateMe_(requireAdmin_(body), body));
+      result = apiUpdateMe_(requireAdmin_(body), body);
+      break;
     case 'updateMyPassword':
-      return jsonOut(apiUpdateMyPassword_(requireAdmin_(body), body));
+      result = apiUpdateMyPassword_(requireAdmin_(body), body);
+      break;
     case 'sendTestMail':
-      return jsonOut(apiSendTestMail_(requireAdmin_(body), body));
+      result = apiSendTestMail_(requireAdmin_(body), body);
+      break;
 
     // ---- manage admins (super) ----
     case 'listUsers':
@@ -162,15 +195,26 @@ function handleAction(action, body) {
       return jsonOut(apiListUsers_());
     case 'createUser':
       requireSuper_(body);
-      return jsonOut(apiCreateUser_(body));
+      result = apiCreateUser_(body);
+      break;
     case 'updateUser':
-      return jsonOut(apiUpdateUser_(requireSuper_(body), body));
+      result = apiUpdateUser_(requireSuper_(body), body);
+      break;
     case 'deleteUser':
-      return jsonOut(apiDeleteUser_(requireSuper_(body), body));
+      result = apiDeleteUser_(requireSuper_(body), body);
+      break;
 
     default:
       throw httpError(404, '없는 API입니다: ' + action);
   }
+
+  if (LOGGABLE[action]) {
+    const actorObj = readSession_(body);
+    const actor = actorObj ? actorObj.username : (action === 'submitForm' ? 'public' : 'unknown');
+    const target = (result && (result.title || result.username || result.id || result.to)) || body.id || body.slug || '';
+    writeLog_('INFO', action, actor, target, action + ' 처리 완료', 'OK');
+  }
+  return jsonOut(result);
 }
 
 // ============================================================
@@ -196,7 +240,12 @@ function getSecret_() {
 }
 
 function ensureInitialized_() {
-  if (getProp_('SPREADSHEET_ID') && getProp_('FILES_FOLDER_ID') && getProp_('SUBMISSIONS_FOLDER_ID')) {
+  if (
+    getProp_('SPREADSHEET_ID') &&
+    getProp_('FILES_FOLDER_ID') &&
+    getProp_('SUBMISSIONS_FOLDER_ID') &&
+    getProp_('SHEETS_VERSION') === '2'
+  ) {
     return;
   }
   const lock = LockService.getScriptLock();
@@ -222,18 +271,20 @@ function ensureInitialized_() {
       setProp_('SUBMISSIONS_FOLDER_ID', f.getId());
     }
 
-    // Spreadsheet
+    // Spreadsheet (use bound sheet if present, else existing ID, else create new)
     let ssId = getProp_('SPREADSHEET_ID');
     let ss;
     if (ssId) {
       ss = SpreadsheetApp.openById(ssId);
     } else {
-      ss = SpreadsheetApp.create('모두의 서식 DB');
+      ss = SpreadsheetApp.getActiveSpreadsheet();
+      if (!ss) {
+        ss = SpreadsheetApp.create('모두의 서식 DB');
+        try {
+          DriveApp.getFileById(ss.getId()).moveTo(rootFolder);
+        } catch (_) {}
+      }
       ssId = ss.getId();
-      // Move spreadsheet into rootFolder
-      try {
-        DriveApp.getFileById(ssId).moveTo(rootFolder);
-      } catch (_) {}
       setProp_('SPREADSHEET_ID', ssId);
     }
 
@@ -246,12 +297,21 @@ function ensureInitialized_() {
     ensureSheet_(ss, 'submissions', [
       'id', 'template_id', 'field_values', 'pdf_file_id', 'user_agent', 'created_at',
     ]);
+    ensureSheet_(ss, 'settings', [
+      'key', 'value', 'description', 'updated_at',
+    ]);
+    ensureSheet_(ss, 'logs', [
+      'timestamp', 'level', 'action', 'actor', 'target', 'detail', 'status',
+    ]);
 
     // Remove default 'Sheet1' / '시트1' if extra
     const def = ss.getSheetByName('Sheet1') || ss.getSheetByName('시트1');
     if (def && ss.getSheets().length > 1) {
       ss.deleteSheet(def);
     }
+
+    // Populate default settings rows if missing
+    syncDefaultSettings_(ss);
 
     // Bootstrap super admin if empty
     const adminsSheet = ss.getSheetByName('admins');
@@ -264,10 +324,86 @@ function ensureInitialized_() {
       adminsSheet.appendRow([
         id, username, '최고 관리자', email, hashPassword_(password), 'super', 1, now, '',
       ]);
+      writeLogToSheet_(ss, 'INFO', 'bootstrap', 'system', username, '최초 최고 관리자 계정 생성', 'OK');
     }
+
+    setProp_('SHEETS_VERSION', '2');
   } finally {
     lock.releaseLock();
   }
+}
+
+let SETTINGS_CACHE_ = null;
+
+function syncDefaultSettings_(ss) {
+  const sh = ss.getSheetByName('settings');
+  const existing = {};
+  const vals = sh.getDataRange().getValues();
+  for (let i = 1; i < vals.length; i++) {
+    if (vals[i][0]) existing[String(vals[i][0])] = true;
+  }
+  const now = kstNow_();
+  const defaults = [
+    ['APP_URL', getProp_('APP_URL', ''), '프론트엔드(GitHub Pages) 공개 주소 (알림 메일 링크용)'],
+    ['MAX_TEMPLATE_MB', getProp_('MAX_TEMPLATE_MB', String(MAX_TEMPLATE_MB)), '서식 파일 최대 업로드 용량 (MB)'],
+    ['ROOT_FOLDER_ID', getProp_('ROOT_FOLDER_ID', ''), '구글 드라이브 데이터 루트 폴더 ID'],
+    ['FILES_FOLDER_ID', getProp_('FILES_FOLDER_ID', ''), '원본 서식 파일 저장 폴더 ID'],
+    ['SUBMISSIONS_FOLDER_ID', getProp_('SUBMISSIONS_FOLDER_ID', ''), '제출 PDF 저장 폴더 ID'],
+    ['GOOGLE_CLIENT_ID', getProp_('GOOGLE_CLIENT_ID', ''), '구글 드라이브 선택창 Client ID'],
+    ['GOOGLE_API_KEY', getProp_('GOOGLE_API_KEY', ''), '구글 드라이브 선택창 API Key'],
+    ['GOOGLE_APP_ID', getProp_('GOOGLE_APP_ID', ''), '구글 드라이브 선택창 App ID'],
+  ];
+  defaults.forEach((d) => {
+    if (!existing[d[0]]) {
+      sh.appendRow([d[0], d[1], d[2], now]);
+    }
+  });
+}
+
+function getSetting_(key, fallback) {
+  if (!SETTINGS_CACHE_) {
+    SETTINGS_CACHE_ = {};
+    try {
+      const sh = getDb_().getSheetByName('settings');
+      if (sh) {
+        const vals = sh.getDataRange().getValues();
+        for (let i = 1; i < vals.length; i++) {
+          if (vals[i][0]) SETTINGS_CACHE_[String(vals[i][0])] = String(vals[i][1] || '');
+        }
+      }
+    } catch (_) {}
+  }
+  const v = SETTINGS_CACHE_[key];
+  if (v !== undefined && v !== '') return v;
+  return getProp_(key, fallback);
+}
+
+function kstNow_() {
+  return Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd HH:mm:ss');
+}
+
+function writeLogToSheet_(ss, level, action, actor, target, detail, status) {
+  try {
+    const sh = ss.getSheetByName('logs');
+    if (!sh) return;
+    sh.appendRow([
+      kstNow_(),
+      String(level || 'INFO'),
+      String(action || ''),
+      String(actor || ''),
+      String(target || ''),
+      String(detail || '').slice(0, 500),
+      String(status || ''),
+    ]);
+  } catch (_) {}
+}
+
+function writeLog_(level, action, actor, target, detail, status) {
+  try {
+    const ssId = getProp_('SPREADSHEET_ID');
+    if (!ssId) return;
+    writeLogToSheet_(SpreadsheetApp.openById(ssId), level, action, actor, target, detail, status);
+  } catch (_) {}
 }
 
 function getOrCreateSubfolder_(parent, name) {
@@ -487,12 +623,14 @@ function apiLogin_(body) {
   const ok = row ? verifyPassword_(password, row.password_hash) : false;
   if (!row || !ok) {
     recordLoginFail_(username);
+    writeLog_('WARN', 'login', username || 'unknown', '', '로그인 실패', '401');
     throw httpError(401, '아이디 또는 비밀번호가 올바르지 않습니다.');
   }
   clearLoginFail_(username);
   updateRowByIndex_('admins', row._row, { last_login_at: nowIso_() });
   const admin = rowToAdmin_(row);
   const token = createSessionToken_(admin);
+  writeLog_('INFO', 'login', admin.username, admin.role, '로그인 성공', 'OK');
   return { ok: true, token: token, user: adminPublic_(admin) };
 }
 
@@ -907,7 +1045,7 @@ function apiSubmitForm_(body) {
   const to = parseEmails_(t.settings.notifyEmails);
   if (to.length) {
     try {
-      const appUrl = getProp_('APP_URL', '').replace(/\/$/, '');
+      const appUrl = getSetting_('APP_URL', '').replace(/\/$/, '');
       const viewUrl = appUrl ? appUrl + '/submissions.html?id=' + encodeURIComponent(t.id) : '';
       const rows = t.fields.map((f, i) => ({
         label: f.label || (typeLabel_(f.type) + ' ' + (i + 1)),
@@ -922,6 +1060,7 @@ function apiSubmitForm_(body) {
       sendSubmissionEmail_(to, t, rows, createdAt, viewUrl, attachBlob);
     } catch (mailErr) {
       Logger.log('알림 메일 발송 실패: ' + mailErr.message);
+      writeLog_('WARN', 'notifyMail', 'system', t.title, '알림 메일 발송 실패: ' + mailErr.message, 'FAIL');
     }
   }
 
@@ -1350,5 +1489,8 @@ function jsonOut(data) {
 function errorOut(err) {
   const status = (err && err.status) || 500;
   const msg = (err && err.message) || '서버 오류가 발생했습니다.';
+  if (status >= 500) {
+    writeLog_('ERROR', 'system', '', '', msg, String(status));
+  }
   return jsonOut({ ok: false, status: status, error: msg });
 }
